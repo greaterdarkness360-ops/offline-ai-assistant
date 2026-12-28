@@ -400,7 +400,10 @@ fun TowrMainScreen(gemmaEngine: GemmaEngine, actionRouter: ActionRouter) {
                         var usedEngine = ""
                         var cloudDiagnosticError = ""
 
-                        val recentTurns = messages.takeLast(6).filter { !it.isLoading }
+                        val currentUserMsgId = messages.getOrNull(messages.size - 2)?.id
+                        val recentTurns = messages
+                            .filter { !it.isLoading && it.id != currentUserMsgId }
+                            .takeLast(6)
                         val historyBuilder = StringBuilder()
                         for (turn in recentTurns) {
                             val role = if (turn.sender == MessageSender.USER) "Pengguna" else "TOWR"
@@ -413,17 +416,8 @@ fun TowrMainScreen(gemmaEngine: GemmaEngine, actionRouter: ActionRouter) {
                             }
                         }
 
-                        val systemInstruction = """
-                            Kamu adalah TOWR, asisten AI eksekutif Android on-device dan hybrid yang dibuat oleh Natanael.
-                            PANDUAN:
-                            1. Jika pengguna meminta aksi sistem HP, jawab HANYA dalam format JSON satu baris:
-                               - Cari file: {"action": "search_files", "query": "kata_kunci"}
-                               - Hapus file: {"action": "delete_file", "file_name": "nama_atau_nomor_atau_semua"}
-                               - Cek email masuk: {"action": "check_email", "query": "is:unread"}
-                               - WhatsApp: {"action": "share_wa", "contact_name": "NamaKontak", "text": "isi pesan"}
-                               - Buka app: {"action": "open_app", "app_name": "NamaApp"}
-                            2. Jika pertanyaan umum, sapaan santai ("halo, siapakah kau"), atau pertanyaan evaluasi konteks ("apakah sudah ini semuanya?"), jawab ramah secara manusiawi TANPA format JSON.
-                        """.trimIndent()
+                        val systemInstruction = GemmaEngine.SYSTEM_PROMPT
+                        val aiTemperature = prefs.getFloat("ai_temperature", 0.8f)
 
                         val finalRouterResponse = withContext(Dispatchers.IO) {
                             if (isCloudActive) {
@@ -432,7 +426,8 @@ fun TowrMainScreen(gemmaEngine: GemmaEngine, actionRouter: ActionRouter) {
                                     systemPrompt = systemInstruction,
                                     conversationHistory = historyBuilder.toString(),
                                     userPrompt = promptText,
-                                    customModelName = selectedCloudModel
+                                    customModelName = selectedCloudModel,
+                                    temperature = aiTemperature
                                 )
                                 if (!cloudRes.startsWith("ERROR")) {
                                     rawAiOutput = cloudRes
@@ -444,8 +439,12 @@ fun TowrMainScreen(gemmaEngine: GemmaEngine, actionRouter: ActionRouter) {
 
                             if (rawAiOutput.isBlank()) {
                                 if (gemmaEngine.isModelLoaded) {
-                                    val fullLocalPrompt = "$systemInstruction\n\n$historyBuilder\nPengguna: $promptText\nTOWR:"
-                                    rawAiOutput = gemmaEngine.askGemma(fullLocalPrompt)
+                                    rawAiOutput = gemmaEngine.askGemma(
+                                        userPrompt = promptText,
+                                        conversationHistory = historyBuilder.toString(),
+                                        systemPrompt = systemInstruction,
+                                        temperature = aiTemperature
+                                    )
                                     usedEngine = if (cloudDiagnosticError.isNotBlank()) "Gemma 2B (Fallback GPU)" else "Gemma 2B INT4 (Local GPU)"
                                 } else {
                                     usedEngine = if (cloudDiagnosticError.isNotBlank()) "Direct Router (Cloud Error)" else "Direct Action Router"
@@ -466,14 +465,26 @@ fun TowrMainScreen(gemmaEngine: GemmaEngine, actionRouter: ActionRouter) {
 
                         val executionLatency = System.currentTimeMillis() - startTime
 
-                        val executionLog = listOf(
-                            ToolExecutionLog(
-                                toolName = usedEngine,
-                                actionDetail = if (rawAiOutput.isNotBlank()) "Output: ${rawAiOutput.take(50)}" else (cloudDiagnosticError.ifBlank { "Pattern Matched" }),
-                                latencyMs = executionLatency,
-                                isSuccess = true
+                        val executionLog = buildList {
+                            add(
+                                ToolExecutionLog(
+                                    toolName = usedEngine,
+                                    actionDetail = if (rawAiOutput.isNotBlank()) "Output: ${rawAiOutput.take(80)}" else (cloudDiagnosticError.ifBlank { "Pattern Matched" }),
+                                    latencyMs = executionLatency,
+                                    isSuccess = !usedEngine.contains("Cloud Error")
+                                )
                             )
-                        )
+                            finalRouterResponse.stepLogs.forEach { step ->
+                                add(
+                                    ToolExecutionLog(
+                                        toolName = step.action,
+                                        actionDetail = step.detail,
+                                        latencyMs = step.latencyMs,
+                                        isSuccess = step.isSuccess
+                                    )
+                                )
+                            }
+                        }
 
                         val loadingIndex = messages.indexOfFirst { it.id == loadingMessageId }
                         if (loadingIndex != -1) {
@@ -810,7 +821,8 @@ fun ConfirmationDeleteCard(
 fun CollapsibleThinkingCard(thinkingLogs: List<ToolExecutionLog>) {
     var isExpanded by remember { mutableStateOf(false) }
     val arrowRotation by animateFloatAsState(targetValue = if (isExpanded) 180f else 0f, label = "arrowAnim")
-    val totalLatency = thinkingLogs.sumOf { it.latencyMs }
+    val totalLatency = thinkingLogs.maxOfOrNull { it.latencyMs } ?: 0L
+    val allSucceeded = thinkingLogs.all { it.isSuccess }
 
     Column(
         modifier = Modifier
@@ -828,7 +840,12 @@ fun CollapsibleThinkingCard(thinkingLogs: List<ToolExecutionLog>) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.CheckCircle, contentDescription = "Sukses", tint = TowrEmeraldGreen, modifier = Modifier.size(16.dp))
+                Icon(
+                    imageVector = if (allSucceeded) Icons.Default.CheckCircle else Icons.Default.Warning,
+                    contentDescription = if (allSucceeded) "Sukses" else "Ada Kendala",
+                    tint = if (allSucceeded) TowrEmeraldGreen else Color(0xFFFFB74D),
+                    modifier = Modifier.size(16.dp)
+                )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Log Eksekusi (${thinkingLogs.size} Tool • ${totalLatency}ms)", color = TowrTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             }
@@ -838,7 +855,9 @@ fun CollapsibleThinkingCard(thinkingLogs: List<ToolExecutionLog>) {
         AnimatedVisibility(visible = isExpanded, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
                 thinkingLogs.forEach { log ->
-                    Text("• ${log.toolName} [${log.latencyMs}ms]: ${log.actionDetail}", color = TowrSkyBlue, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    val statusPrefix = if (log.isSuccess) "✓" else "⚠"
+                    val textColor = if (log.isSuccess) TowrSkyBlue else Color(0xFFFFB74D)
+                    Text("$statusPrefix ${log.toolName} [${log.latencyMs}ms]: ${log.actionDetail}", color = textColor, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     Spacer(modifier = Modifier.height(4.dp))
                 }
             }
@@ -1136,7 +1155,7 @@ fun openFileWithSystemApp(context: Context, filePath: String) {
 
         val uri: Uri = FileProvider.getUriForFile(
             context,
-            "${context.packageName}.fileprovider",
+            "${context.packageName}.provider",
             file
         )
 

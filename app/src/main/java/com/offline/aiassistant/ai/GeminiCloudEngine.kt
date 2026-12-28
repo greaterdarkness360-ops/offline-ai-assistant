@@ -78,7 +78,8 @@ object GeminiCloudEngine {
         systemPrompt: String,
         conversationHistory: String,
         userPrompt: String,
-        customModelName: String? = null
+        customModelName: String? = null,
+        temperature: Float = 0.8f
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isBlank()) {
@@ -106,7 +107,10 @@ object GeminiCloudEngine {
         val partsArray = JSONArray().put(partObject)
         val contentObject = JSONObject().put("parts", partsArray)
         val contentsArray = JSONArray().put(contentObject)
-        val rootJson = JSONObject().put("contents", contentsArray)
+        val generationConfig = JSONObject().put("temperature", temperature.coerceIn(0.1f, 1.0f).toDouble())
+        val rootJson = JSONObject()
+            .put("contents", contentsArray)
+            .put("generationConfig", generationConfig)
         val jsonPayloadString = rootJson.toString()
 
         var lastError = ""

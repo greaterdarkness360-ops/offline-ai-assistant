@@ -157,7 +157,7 @@ class ShareBridgeTool(private val context: Context) {
 
             try {
                 context.startActivity(intent)
-                "Berhasil membagikan file '${file.name}' ke$targetApp."
+                "Berhasil membagikan file '${file.name}' ke $targetApp."
             } catch (_: Exception) {
                 val chooser = Intent.createChooser(intent.apply { `package` = null }, "Kirim file ke...")
                 chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

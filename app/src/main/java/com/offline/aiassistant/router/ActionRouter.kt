@@ -11,6 +11,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.json.JSONObject
+import android.os.Environment
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -23,6 +26,7 @@ data class AgentAction(
     val file_name: String? = null,
     val min_size_mb: Double? = null,
     val max_size_mb: Double? = null,
+    val max_age_hours: Long? = null,
     val sort_by: String? = null,
     val app_name: String? = null,
     val folder: String? = null,
@@ -30,10 +34,18 @@ data class AgentAction(
     val images: List<String>? = null,
     val output_pdf: String? = null,
     val target_app: String? = null,
+    val contact_name: String? = null,
     val text: String? = null,
     val file_path: String? = null,
     val title: String? = null,
     val content: String? = null
+)
+
+data class StepExecutionLog(
+    val action: String,
+    val detail: String,
+    val latencyMs: Long,
+    val isSuccess: Boolean
 )
 
 // =========================================================================
@@ -48,7 +60,8 @@ data class PendingDeleteInfo(
 data class RouterResponse(
     val message: String,
     val files: List<FileItemInfo> = emptyList(),
-    val pendingDelete: PendingDeleteInfo? = null
+    val pendingDelete: PendingDeleteInfo? = null,
+    val stepLogs: List<StepExecutionLog> = emptyList()
 )
 
 class ActionRouter(private val context: Context) {
@@ -60,9 +73,9 @@ class ActionRouter(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("towr_prefs", Context.MODE_PRIVATE)
 
-    private val jsonParser = Json { 
-        ignoreUnknownKeys = true 
-        isLenient = true 
+    private val jsonParser = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
     }
 
     // Eksekusi final saat pengguna menekan tombol "Hapus Permanen" pada kartu dialog
@@ -73,6 +86,7 @@ class ActionRouter(private val context: Context) {
             val f = File(item.path)
             if (f.exists() && f.delete()) {
                 deletedCount++
+                FileTools.lastSearchResults.removeAll { it.path == item.path }
             } else {
                 failedCount++
             }
@@ -88,12 +102,15 @@ class ActionRouter(private val context: Context) {
     fun deleteFileByName(targetName: String): String {
         val cleanName = targetName.trim()
         if (cleanName.isBlank()) return "Sebutkan nama file yang ingin dihapus."
-        val found = fileTools.searchFiles(cleanName)
+        val found = fileTools.resolveTargetFiles(cleanName)
         if (found.isEmpty()) return "Berkas '$targetName' tidak ditemukan di penyimpanan."
         var deleted = 0
         for (item in found) {
             val f = File(item.path)
-            if (f.exists() && f.delete()) deleted++
+            if (f.exists() && f.delete()) {
+                deleted++
+                FileTools.lastSearchResults.removeAll { it.path == item.path }
+            }
         }
         return if (deleted > 0) "Berhasil menghapus $deleted berkas yang cocok dengan '$targetName'."
         else "Gagal menghapus berkas '$targetName'."
@@ -105,7 +122,7 @@ class ActionRouter(private val context: Context) {
         if (cleanName.isBlank()) {
             return RouterResponse("Sebutkan nama file yang ingin dihapus.")
         }
-        val found = fileTools.searchFiles(cleanName)
+        val found = fileTools.resolveTargetFiles(cleanName)
         if (found.isEmpty()) {
             return RouterResponse("Berkas '$cleanName' tidak ditemukan di penyimpanan.")
         }
@@ -124,13 +141,23 @@ class ActionRouter(private val context: Context) {
     suspend fun processInstruction(input: String): RouterResponse = withContext(Dispatchers.IO) {
         val trimmed = input.trim()
 
-        val cleanJson = extractJsonPayload(trimmed)
-        if (cleanJson != null) {
-            return@withContext try {
-                val parsedAction = jsonParser.decodeFromString<AgentAction>(cleanJson)
-                executeJsonAction(parsedAction)
-            } catch (e: Exception) {
-                RouterResponse("Gagal membaca aksi JSON: ${e.localizedMessage}")
+        val actionPlan = extractActionPlan(trimmed)
+        if (actionPlan != null) {
+            if (actionPlan.isEmpty()) {
+                return@withContext RouterResponse("Tidak ada aksi valid yang ditemukan dalam rencana JSON.")
+            }
+            return@withContext if (actionPlan.size == 1) {
+                val start = System.currentTimeMillis()
+                val res = executeJsonAction(actionPlan[0], null)
+                val log = StepExecutionLog(
+                    action = actionPlan[0].action,
+                    detail = res.message.lineSequence().firstOrNull()?.take(80) ?: "",
+                    latencyMs = System.currentTimeMillis() - start,
+                    isSuccess = !res.message.startsWith("Gagal") && !res.message.startsWith("❌")
+                )
+                res.copy(stepLogs = listOf(log))
+            } else {
+                executeActionPlan(actionPlan)
             }
         }
 
@@ -150,7 +177,7 @@ class ActionRouter(private val context: Context) {
                 } else {
                     val targetName = trimmed
                         .replace(Regex("(?i)^(hapus file|hapus)\\s*"), "")
-                        .replace(Regex("(?i)(semua|yang bernama|file|berkas)\\s*"), "")
+                        .replace(Regex("(?i)(yang bernama|file|berkas)\\s*"), "")
                         .trim()
 
                     prepareDeleteResponse(targetName)
@@ -158,13 +185,13 @@ class ActionRouter(private val context: Context) {
             }
 
             // PENGIRIMAN PESAN WHATSAPP
-            lower.contains("whatsapp") || lower.contains("wa") -> {
-                val waText = trimmed.replace(Regex("(?i)^(kirim ke wa|kirim wa|wa|whatsapp)\\s*[:,-]?\\s*"), "")
-                RouterResponse(shareBridgeTool.shareTextToApp(waText, "whatsapp"))
+            Regex("\\b(whatsapp|wa)\\b").containsMatchIn(lower) -> {
+                val (contactName, waText) = parseWhatsAppCommand(trimmed)
+                RouterResponse(shareBridgeTool.shareTextToApp(waText, "whatsapp", contactName))
             }
 
-            lower.contains("telegram") || lower.contains("tele") -> {
-                val messageText = trimmed.replace(Regex("(?i)^(kirim ke telegram|kirim pesan ke telegram|bagikan ke telegram|telegram)\\s*[:,-]?\\s*"), "")
+            Regex("\\b(telegram|tele|tg)\\b").containsMatchIn(lower) -> {
+                val messageText = trimmed.replace(Regex("(?i)^(kirim ke telegram|kirim pesan ke telegram|bagikan ke telegram|telegram|tele|tg)\\s*[:,-]?\\s*"), "")
                 RouterResponse(shareBridgeTool.shareTextToApp(messageText, "telegram"))
             }
 
@@ -181,12 +208,15 @@ class ActionRouter(private val context: Context) {
 
             lower.contains("file ganda") || lower.contains("duplikat") || lower.contains("file double") -> {
                 val list = fileTools.getDuplicateFilesList("Download")
+                FileTools.lastSearchResults.clear()
+                FileTools.lastSearchResults.addAll(list)
+                FileTools.lastSearchQuery = "File duplikat (Download)"
                 RouterResponse("Ditemukan ${list.size} file duplikat di folder Download:", list)
             }
 
             lower.contains("pdf") && (lower.contains("satukan") || lower.contains("ubah") || lower.contains("gabung")) -> {
                 val imageList = extractImageNames(trimmed)
-                val msg = if (imageList.isEmpty()) "Sebutkan nama file gambar (contoh: foto1.jpg, foto2.jpg)." 
+                val msg = if (imageList.isEmpty()) "Sebutkan nama file gambar (contoh: foto1.jpg, foto2.jpg)."
                           else fileTools.convertImagesToPdf(imageList, "Dokumen_TOWR.pdf")
                 RouterResponse(msg)
             }
@@ -198,6 +228,8 @@ class ActionRouter(private val context: Context) {
             lower.startsWith("cari file") || lower.startsWith("cari") || lower.startsWith("temukan") -> {
                 var minMb: Double? = null
                 var maxMb: Double? = null
+                var maxAgeHours: Long? = null
+                var folderFilter: String? = null
                 var sortBy: String? = null
 
                 val sizeMatch = Regex("(lebih dari|>|di atas)\\s*(\\d+)\\s*(mb|megabyte)", RegexOption.IGNORE_CASE).find(lower)
@@ -206,16 +238,32 @@ class ActionRouter(private val context: Context) {
                 val smallerMatch = Regex("(kurang dari|<|di bawah)\\s*(\\d+)\\s*(mb|megabyte)", RegexOption.IGNORE_CASE).find(lower)
                 if (smallerMatch != null) maxMb = smallerMatch.groupValues[2].toDoubleOrNull()
 
+                val hoursMatch = Regex("(\\d+)\\s*jam\\s*(terakhir|ke belakang)?", RegexOption.IGNORE_CASE).find(lower)
+                if (hoursMatch != null) maxAgeHours = hoursMatch.groupValues[1].toLongOrNull()
+
+                if (lower.contains("folder download") || lower.contains("di download") || lower.contains("unduhan")) {
+                    folderFilter = "Download"
+                }
+
                 if (lower.contains("paling lama") || lower.contains("terlama")) sortBy = "oldest"
                 if (lower.contains("paling baru") || lower.contains("terbaru")) sortBy = "newest"
                 if (lower.contains("paling besar") || lower.contains("terbesar")) sortBy = "largest"
 
                 val cleanQuery = trimmed
                     .replace(Regex("(?i)^(cari file|cari|temukan)\\s*"), "")
+                    .replace(Regex("(?i)(\\d+\\s*jam\\s*(terakhir|ke belakang)?|folder\\s+download|di\\s+download|unduhan)"), "")
                     .replace(Regex("(?i)(yang|berukuran|lebih dari|kurang dari|di atas|di bawah|\\d+\\s*mb|paling lama|paling baru|paling besar|terlama|terbaru|terbesar)"), "")
+                    .replace(Regex("\\s+"), " ")
                     .trim()
 
-                val foundFiles = fileTools.searchFilesAdvanced(cleanQuery, minMb, maxMb, sortBy)
+                val foundFiles = fileTools.searchFilesAdvanced(
+                    query = cleanQuery,
+                    minSizeMb = minMb,
+                    maxSizeMb = maxMb,
+                    sortBy = sortBy,
+                    maxAgeHours = maxAgeHours,
+                    folderFilter = folderFilter
+                )
 
                 if (foundFiles.isEmpty()) {
                     RouterResponse("Tidak ditemukan file yang memenuhi kriteria pencarian.")
@@ -230,7 +278,65 @@ class ActionRouter(private val context: Context) {
         }
     }
 
-    private suspend fun executeJsonAction(action: AgentAction): RouterResponse {
+    private suspend fun executeActionPlan(actions: List<AgentAction>): RouterResponse {
+        val stepLogs = mutableListOf<StepExecutionLog>()
+        val messages = mutableListOf<String>()
+        var latestFiles: List<FileItemInfo> = emptyList()
+        var pendingDelete: PendingDeleteInfo? = null
+        var lastGeneratedFilePath: String? = null
+
+        for ((index, action) in actions.withIndex()) {
+            val stepStart = System.currentTimeMillis()
+            val response = try {
+                executeJsonAction(action, lastGeneratedFilePath)
+            } catch (e: Exception) {
+                RouterResponse("Gagal menjalankan langkah ${index + 1} (${action.action}): ${e.localizedMessage}")
+            }
+            val latency = System.currentTimeMillis() - stepStart
+
+            if (action.action.equals("images_to_pdf", ignoreCase = true) && response.message.startsWith("Berhasil")) {
+                val pdfName = action.output_pdf ?: "TOWR_Result.pdf"
+                val candidate = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), pdfName)
+                if (candidate.exists()) {
+                    lastGeneratedFilePath = candidate.absolutePath
+                }
+            }
+
+            if (response.files.isNotEmpty()) {
+                latestFiles = response.files
+            }
+
+            val isSuccess = !response.message.startsWith("Gagal") &&
+                !response.message.startsWith("❌") &&
+                !response.message.startsWith("Aksi '")
+            stepLogs.add(
+                StepExecutionLog(
+                    action = "Langkah ${index + 1}: ${action.action}",
+                    detail = response.message.lineSequence().firstOrNull()?.take(80) ?: "",
+                    latencyMs = latency,
+                    isSuccess = isSuccess
+                )
+            )
+            messages.add("${index + 1}. ${response.message}")
+
+            if (response.pendingDelete != null) {
+                pendingDelete = response.pendingDelete
+                if (index < actions.lastIndex) {
+                    messages.add("⏸️ Sisa ${actions.size - 1 - index} langkah ditunda menunggu konfirmasi penghapusan.")
+                }
+                break
+            }
+        }
+
+        return RouterResponse(
+            message = "⚡ Eksekusi beruntun (${stepLogs.size}/${actions.size} langkah):\n\n" + messages.joinToString("\n\n"),
+            files = latestFiles,
+            pendingDelete = pendingDelete,
+            stepLogs = stepLogs
+        )
+    }
+
+    private suspend fun executeJsonAction(action: AgentAction, fallbackFilePath: String?): RouterResponse {
         return when (action.action.lowercase()) {
             // INTEGRASI EMAIL (GOOGLE APPS SCRIPT)
             "check_email", "fetch_emails", "get_emails", "read_emails", "list_emails", "email" -> {
@@ -245,7 +351,9 @@ class ActionRouter(private val context: Context) {
                     query = action.query ?: action.file_name ?: "",
                     minSizeMb = action.min_size_mb,
                     maxSizeMb = action.max_size_mb,
-                    sortBy = action.sort_by
+                    sortBy = action.sort_by,
+                    maxAgeHours = action.max_age_hours,
+                    folderFilter = action.folder
                 )
                 RouterResponse("Ditemukan ${list.size} file:", list)
             }
@@ -254,18 +362,58 @@ class ActionRouter(private val context: Context) {
                     RouterResponse(fileTools.cleanDuplicateFiles(action.folder ?: "Download", deleteDuplicates = true))
                 } else {
                     val list = fileTools.getDuplicateFilesList(action.folder ?: "Download")
+                    FileTools.lastSearchResults.clear()
+                    FileTools.lastSearchResults.addAll(list)
+                    FileTools.lastSearchQuery = "File duplikat (${action.folder ?: "Download"})"
                     RouterResponse("Ditemukan ${list.size} file ganda:", list)
                 }
             }
             "images_to_pdf" -> RouterResponse(fileTools.convertImagesToPdf(action.images ?: emptyList(), action.output_pdf ?: "TOWR_Result.pdf"))
             "open_app" -> RouterResponse(appLauncherTool.openAppByName(action.app_name ?: ""))
             "inspect_usage" -> RouterResponse(usageStatsTool.getRecentUsageSummary())
-            "share_wa" -> RouterResponse(shareBridgeTool.shareTextToApp(action.text ?: "", "whatsapp"))
-            "share_text" -> RouterResponse(shareBridgeTool.shareTextToApp(action.text ?: "", action.target_app ?: "general"))
-            "share_file" -> RouterResponse(shareBridgeTool.shareFileToApp(action.file_path ?: "", action.target_app ?: "general"))
+            "share_wa" -> RouterResponse(shareBridgeTool.shareTextToApp(action.text ?: "", "whatsapp", action.contact_name))
+            "share_text" -> RouterResponse(shareBridgeTool.shareTextToApp(action.text ?: "", action.target_app ?: "general", action.contact_name))
+            "share_file" -> {
+                val requestedPath = action.file_path?.trim().orEmpty()
+                val resolvedPath = when {
+                    requestedPath.isNotBlank() && File(requestedPath).exists() -> requestedPath
+                    requestedPath.isNotBlank() -> fileTools.resolveTargetFiles(requestedPath).firstOrNull()?.path ?: requestedPath
+                    !fallbackFilePath.isNullOrBlank() -> fallbackFilePath
+                    else -> FileTools.lastSearchResults.firstOrNull()?.path ?: ""
+                }
+                if (resolvedPath.isBlank()) {
+                    RouterResponse("Sebutkan berkas yang ingin dibagikan.")
+                } else {
+                    RouterResponse(shareBridgeTool.shareFileToApp(resolvedPath, action.target_app ?: "general"))
+                }
+            }
             "save_note_for_notion" -> RouterResponse(shareBridgeTool.saveNoteForNotion(action.title ?: "Catatan", action.content ?: ""))
             else -> RouterResponse("Aksi '${action.action}' tidak dikenali oleh sistem TOWR.")
         }
+    }
+
+    private fun parseWhatsAppCommand(trimmed: String): Pair<String?, String> {
+        val stripped = trimmed
+            .replace(Regex("(?i)^(kirim\\s+(pesan\\s+)?(ke\\s+)?(wa|whatsapp)|chat\\s+(wa|whatsapp)|wa|whatsapp)\\s*[:,-]?\\s*"), "")
+            .trim()
+
+        // Pola: "ke Budi: halo apa kabar" atau "Budi: halo apa kabar"
+        val colonMatch = Regex("(?i)^(?:ke\\s+)?([^:,-]+?)\\s*[:,]\\s*(.*)$").find(stripped)
+        if (colonMatch != null) {
+            val contact = colonMatch.groupValues[1].trim()
+            val message = colonMatch.groupValues[2].trim()
+            return Pair(contact.ifBlank { null }, message)
+        }
+
+        // Pola: "ke Budi pesan halo apa kabar" / "ke Budi halo"
+        val toMatch = Regex("(?i)^ke\\s+([^\\s]+)(?:\\s+(?:pesan|isi|bilang)\\s+|\\s+)?(.*)$").find(stripped)
+        if (toMatch != null) {
+            val contact = toMatch.groupValues[1].trim()
+            val message = toMatch.groupValues[2].trim()
+            return Pair(contact.ifBlank { null }, message)
+        }
+
+        return Pair(null, stripped)
     }
 
     private suspend fun fetchEmailsFromGas(query: String?): String = withContext(Dispatchers.IO) {
@@ -370,15 +518,77 @@ class ActionRouter(private val context: Context) {
         return regex.findAll(text).map { it.value }.toList()
     }
 
-    private fun extractJsonPayload(text: String): String? {
-        val start = text.indexOf('{')
-        val end = text.lastIndexOf('}')
-        if (start != -1 && end != -1 && end > start) {
-            val candidate = text.substring(start, end + 1).trim()
-            if (candidate.contains("\"action\"")) {
-                return candidate
+    private fun extractActionPlan(text: String): List<AgentAction>? {
+        val cleaned = text
+            .replace(Regex("```(?:json)?", RegexOption.IGNORE_CASE), "")
+            .replace("```", "")
+            .trim()
+
+        if (!cleaned.contains("\"action\"")) return null
+
+        // 1. Cek jika formatnya adalah {"steps": [...]} atau {"action": ...}
+        val objStart = cleaned.indexOf('{')
+        val objEnd = cleaned.lastIndexOf('}')
+        val arrStart = cleaned.indexOf('[')
+        val arrEnd = cleaned.lastIndexOf(']')
+
+        // Jika JSON array muncul lebih dulu daripada object, parse sebagai array langkah
+        if (arrStart != -1 && arrEnd > arrStart && (objStart == -1 || arrStart < objStart)) {
+            val arrCandidate = cleaned.substring(arrStart, arrEnd + 1).trim()
+            val parsedArray = tryParseActionArray(arrCandidate)
+            if (parsedArray != null) return parsedArray
+        }
+
+        if (objStart != -1 && objEnd > objStart) {
+            val objCandidate = cleaned.substring(objStart, objEnd + 1).trim()
+            try {
+                val element = jsonParser.parseToJsonElement(objCandidate)
+                if (element is JsonObject) {
+                    val stepsElement = element["steps"]
+                    if (stepsElement is JsonArray) {
+                        val actions = stepsElement.mapNotNull { step ->
+                            try {
+                                jsonParser.decodeFromString<AgentAction>(step.toString())
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                        if (actions.isNotEmpty()) return actions
+                    }
+                    if (element.containsKey("action")) {
+                        return listOf(jsonParser.decodeFromString<AgentAction>(objCandidate))
+                    }
+                }
+            } catch (_: Exception) {
+                return null
             }
         }
+
+        if (arrStart != -1 && arrEnd > arrStart) {
+            val arrCandidate = cleaned.substring(arrStart, arrEnd + 1).trim()
+            return tryParseActionArray(arrCandidate)
+        }
+
         return null
+    }
+
+    private fun tryParseActionArray(candidate: String): List<AgentAction>? {
+        return try {
+            val element = jsonParser.parseToJsonElement(candidate)
+            if (element is JsonArray) {
+                val actions = element.mapNotNull { item ->
+                    if (item is JsonObject && item.containsKey("action")) {
+                        try {
+                            jsonParser.decodeFromString<AgentAction>(item.toString())
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else null
+                }
+                actions.ifEmpty { null }
+            } else null
+        } catch (_: Exception) {
+            null
+        }
     }
 }
