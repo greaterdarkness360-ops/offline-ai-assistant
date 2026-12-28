@@ -230,6 +230,20 @@ fun AutomationDashboardDialog(
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                QuickPresetChip("AI Filter WA Penting") {
+                                    val rule = AutomationRule(
+                                        name = "AI Filter WA Penting",
+                                        triggerType = TriggerType.NOTIFICATION,
+                                        packageFilter = "whatsapp",
+                                        keywordFilter = "",
+                                        useAi = true,
+                                        aiInstruction = "Jika pesan ini bersifat penting, mendesak, terkait kerja/kampus/keluarga/keuangan, atau meminta tindakan, buat ringkasan 1-2 kalimat dalam Bahasa Indonesia untuk notifikasi. Jika hanya sapaan/promo/grup santai, balas SKIP.",
+                                        actionJson = """{"action":"notify_user","title":"WA Penting: {{title}}","text":"{{text}}"}"""
+                                    )
+                                    store.upsertRule(rule)
+                                    refreshAll()
+                                    Toast.makeText(context, "Template '${rule.name}' ditambahkan!", Toast.LENGTH_SHORT).show()
+                                }
                                 QuickPresetChip("Catat WA Penting") {
                                     val rule = AutomationRule(
                                         name = "Catat Pesan WA Penting",
@@ -496,7 +510,14 @@ private fun AutomationRuleCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(rule.name, color = TowrTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    text = if (rule.useAi) "${rule.name}  [Smart AI]" else rule.name,
+                    color = TowrTextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 val triggerText = when (rule.triggerType) {
                     TriggerType.NOTIFICATION -> "Trigger: Notifikasi (${rule.packageFilter.ifBlank { "semua app" }})"
                     TriggerType.SCHEDULE -> "Trigger: Tiap ${rule.intervalMinutes} menit"
@@ -513,8 +534,8 @@ private fun AutomationRuleCard(
             )
         }
         Text(
-            text = rule.actionJson,
-            color = TowrTextSecondary,
+            text = if (rule.useAi && rule.aiInstruction.isNotBlank()) "AI: ${rule.aiInstruction}" else rule.actionJson,
+            color = if (rule.useAi && rule.aiInstruction.isNotBlank()) TowrElectricCyan else TowrTextSecondary,
             fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
             maxLines = 2,
@@ -613,6 +634,8 @@ private fun CreateRuleDialog(
     var packageFilter by remember { mutableStateOf("whatsapp") }
     var keywordFilter by remember { mutableStateOf("") }
     var intervalText by remember { mutableStateOf("60") }
+    var useAi by remember { mutableStateOf(false) }
+    var aiInstruction by remember { mutableStateOf("") }
     var actionJson by remember {
         mutableStateOf("""{"action":"notify_user","title":"Pesan {{app}}","text":"{{title}}: {{text}}"}""")
     }
@@ -709,10 +732,43 @@ private fun CreateRuleDialog(
                     )
                 }
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Smart AI (Gemini)", color = TowrElectricCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Evaluasi & ringkas otomatis memakai Gemini", color = TowrTextSecondary, fontSize = 10.sp)
+                    }
+                    Switch(
+                        checked = useAi,
+                        onCheckedChange = { useAi = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = TowrElectricCyan, checkedTrackColor = TowrGreenBg)
+                    )
+                }
+
+                if (useAi) {
+                    OutlinedTextField(
+                        value = aiInstruction,
+                        onValueChange = { aiInstruction = it },
+                        label = { Text("Instruksi AI (kapan bertindak / SKIP)", fontSize = 11.sp) },
+                        placeholder = { Text("Ringkas jika penting, selain itu balas SKIP", fontSize = 10.sp) },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 3,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TowrTextPrimary,
+                            unfocusedTextColor = TowrTextPrimary,
+                            focusedBorderColor = TowrElectricCyan,
+                            unfocusedBorderColor = TowrBorderDim
+                        )
+                    )
+                }
+
                 OutlinedTextField(
                     value = actionJson,
                     onValueChange = { actionJson = it },
-                    label = { Text("Aksi JSON (bisa multi-langkah)", fontSize = 11.sp) },
+                    label = { Text(if (useAi) "Aksi Fallback JSON" else "Aksi JSON (bisa multi-langkah)", fontSize = 11.sp) },
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 4,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -738,7 +794,9 @@ private fun CreateRuleDialog(
                         packageFilter = if (triggerType == TriggerType.NOTIFICATION) packageFilter.trim() else "",
                         keywordFilter = if (triggerType == TriggerType.NOTIFICATION) keywordFilter.trim() else "",
                         intervalMinutes = (intervalText.toLongOrNull() ?: 60L).coerceAtLeast(15L),
-                        actionJson = actionJson.trim().ifBlank { """{"action":"check_email","query":"is:unread"}""" }
+                        actionJson = actionJson.trim().ifBlank { """{"action":"check_email","query":"is:unread"}""" },
+                        useAi = useAi,
+                        aiInstruction = if (useAi) aiInstruction.trim() else ""
                     )
                     onSave(rule)
                 },

@@ -1040,6 +1040,8 @@ fun TowrSettingsDialog(
 
     var testStatusText by remember { mutableStateOf("") }
     var isTestingConnection by remember { mutableStateOf(false) }
+    var availableModels by remember { mutableStateOf<List<String>>(emptyList()) }
+    var isLoadingModels by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1110,7 +1112,7 @@ fun TowrSettingsDialog(
                     OutlinedTextField(
                         value = localModel,
                         onValueChange = { localModel = it },
-                        label = { Text("Model Cloud (Default: gemini-3.8-flash)", fontSize = 11.sp) },
+                        label = { Text("Model Cloud (Default: ${GeminiCloudEngine.DEFAULT_MODEL})", fontSize = 11.sp) },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
@@ -1120,6 +1122,68 @@ fun TowrSettingsDialog(
                             unfocusedBorderColor = TowrBorderDim
                         )
                     )
+
+                    // Tombol Ambil Daftar Model Aktif langsung dari API Key
+                    OutlinedButton(
+                        onClick = {
+                            isLoadingModels = true
+                            testStatusText = "Mengambil daftar model Gemini aktif..."
+                            coroutineScope.launch {
+                                val (ok, resultList) = GeminiCloudEngine.listAvailableModels(localKey)
+                                isLoadingModels = false
+                                if (ok) {
+                                    availableModels = resultList
+                                    testStatusText = "🟢 Ditemukan ${resultList.size} model Gemini aktif. Ketuk chip di atas untuk memilih."
+                                } else {
+                                    availableModels = emptyList()
+                                    testStatusText = "🔴 ${resultList.firstOrNull() ?: "Gagal memuat model."}"
+                                }
+                            }
+                        },
+                        border = BorderStroke(1.dp, TowrSkyBlue),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(vertical = 6.dp)
+                    ) {
+                        if (isLoadingModels) {
+                            CircularProgressIndicator(color = TowrSkyBlue, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Text("📋 Ambil Daftar Model Aktif", color = TowrSkyBlue, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+
+                    if (availableModels.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            availableModels.forEach { modelName ->
+                                val isSelected = localModel.trim() == modelName
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (isSelected) TowrGreenBg else TowrSurfaceElevated)
+                                        .border(
+                                            1.dp,
+                                            if (isSelected) TowrElectricCyan else TowrBorderDim,
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .clickable { localModel = modelName }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = modelName,
+                                        color = if (isSelected) TowrElectricCyan else TowrTextSecondary,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     // Tombol Tes Diagnostik Realtime
                     Button(

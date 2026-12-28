@@ -6,6 +6,7 @@ import com.offline.aiassistant.automation.AutomationScheduler
 import com.offline.aiassistant.automation.AutomationStore
 import com.offline.aiassistant.automation.TowrAccessibilityService
 import com.offline.aiassistant.automation.TowrNotificationHelper
+import com.offline.aiassistant.automation.TowrScreenAgent
 import com.offline.aiassistant.automation.TriggerType
 import com.offline.aiassistant.tools.AppLauncherTool
 import com.offline.aiassistant.tools.FileItemInfo
@@ -62,6 +63,10 @@ data class AgentAction(
     val interval_minutes: Long? = null,
     val delay_minutes: Long? = null,
     val enabled: Boolean? = null,
+    val use_ai: Boolean? = false,
+    val ai_instruction: String? = null,
+    val goal: String? = null,
+    val max_steps: Int? = null,
     val task_action: AgentAction? = null,
     val steps: List<AgentAction>? = null
 )
@@ -515,6 +520,22 @@ class ActionRouter(private val context: Context) {
                 val svc = TowrAccessibilityService.instance
                 RouterResponse(svc?.performSystemAction(action.global_action ?: action.text ?: "") ?: accessibilityNotEnabledMessage())
             }
+            "run_goal", "agent_goal", "automate_ui" -> {
+                val goalText = (action.goal ?: action.text ?: action.query).orEmpty().trim()
+                if (goalText.isBlank()) {
+                    RouterResponse("Sebutkan tujuan otomasi layar yang ingin dijalankan.")
+                } else if (backgroundMode) {
+                    TowrNotificationHelper.postNotification(
+                        context,
+                        "TOWR Smart Agent",
+                        "Tujuan layar '$goalText' siap dijalankan saat Anda membuka TOWR."
+                    )
+                    RouterResponse("⏸️ Otomasi layar '$goalText' ditunda karena dipicu di latar belakang.")
+                } else {
+                    val result = TowrScreenAgent(context).runGoal(goalText, action.max_steps ?: 6)
+                    RouterResponse(result.summary)
+                }
+            }
 
             // ATURAN OTOMASI & PENJADWALAN (WorkManager)
             "list_rules" -> RouterResponse(listAutomationRules())
@@ -601,11 +622,12 @@ class ActionRouter(private val context: Context) {
             append("⚡ Daftar Aturan Otomasi (${rules.size}):\n\n")
             rules.forEachIndexed { idx, r ->
                 val status = if (r.enabled) "🟢 AKTIF" else "⚪ NONAKTIF"
+                val aiBadge = if (r.useAi) " [Smart AI]" else ""
                 val triggerDesc = when (r.triggerType) {
                     TriggerType.NOTIFICATION -> "Notifikasi (${r.packageFilter.ifBlank { "semua app" }}${if (r.keywordFilter.isNotBlank()) ", kata: '${r.keywordFilter}'" else ""})"
                     TriggerType.SCHEDULE -> "Tiap ${r.intervalMinutes} menit"
                 }
-                append("${idx + 1}. [${r.id}] ${r.name} — $status\n")
+                append("${idx + 1}. [${r.id}] ${r.name}$aiBadge — $status\n")
                 append("   • Trigger: $triggerDesc\n")
             }
         }.trim()
@@ -626,6 +648,8 @@ class ActionRouter(private val context: Context) {
                 AgentAction(action = "notify_user", title = name, text = action.text ?: action.content ?: "Aturan '$name' aktif.")
             )
         }
+        val aiInstr = action.ai_instruction?.trim().orEmpty()
+        val useAiFlag = action.use_ai == true || aiInstr.isNotBlank()
         val rule = AutomationRule(
             name = name,
             enabled = true,
@@ -634,13 +658,16 @@ class ActionRouter(private val context: Context) {
             keywordFilter = action.keyword_filter?.trim().orEmpty(),
             intervalMinutes = (action.interval_minutes ?: 60L).coerceAtLeast(15L),
             actionJson = payloadJson,
-            notifyOnRun = true
+            notifyOnRun = true,
+            useAi = useAiFlag,
+            aiInstruction = aiInstr
         )
         automationStore.upsertRule(rule)
         if (rule.triggerType == TriggerType.SCHEDULE) {
             AutomationScheduler.scheduleRule(context, rule)
         }
-        return "✅ Aturan otomasi '${rule.name}' berhasil dibuat (ID: ${rule.id}) dan diaktifkan!"
+        val modeLabel = if (useAiFlag) " (Smart AI Gemini aktif)" else ""
+        return "✅ Aturan otomasi '${rule.name}'$modeLabel berhasil dibuat (ID: ${rule.id}) dan diaktifkan!"
     }
 
     private fun parseWhatsAppCommand(trimmed: String): Pair<String?, String> {

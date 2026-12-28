@@ -20,6 +20,8 @@ data class AutomationRule(
     val intervalMinutes: Long = 60L,
     val actionJson: String,
     val notifyOnRun: Boolean = true,
+    val useAi: Boolean = false,
+    val aiInstruction: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     val lastRunAt: Long = 0L
 )

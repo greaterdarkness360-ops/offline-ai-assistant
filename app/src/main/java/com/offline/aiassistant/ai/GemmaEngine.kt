@@ -44,18 +44,21 @@ class GemmaEngine(private val context: Context) {
                - Ketik di kolom input layar: {"action": "input_screen_text", "text": "isi teks", "field_hint": null}
                - Gulir layar: {"action": "scroll_screen", "direction": "down"}
                - Aksi tombol sistem: {"action": "global_action", "global_action": "back|home|recents|notifications|screenshot"}
+               - Agen otomasi layar otonom (multi-langkah UI): {"action": "run_goal", "goal": "tujuan lengkap di layar", "max_steps": 6}
                - Jadwalkan tugas sekali jalan: {"action": "schedule_action", "rule_name": "Judul", "delay_minutes": 30, "task_action": {"action": "notify_user", "title": "Pengingat", "text": "Isi"}}
-               - Buat aturan otomasi: {"action": "create_rule", "rule_name": "NamaAturan", "trigger_type": "notification|schedule", "package_filter": "whatsapp", "keyword_filter": "penting", "interval_minutes": 60, "task_action": {"action": "save_note_for_notion", "title": "{{title}}", "content": "{{text}}"}}
+               - Buat aturan otomasi (bisa Smart AI Gemini): {"action": "create_rule", "rule_name": "NamaAturan", "trigger_type": "notification|schedule", "package_filter": "whatsapp", "keyword_filter": "", "interval_minutes": 60, "use_ai": true, "ai_instruction": "instruksi penilaian/ringkasan", "task_action": {"action": "save_note_for_notion", "title": "{{title}}", "content": "{{text}}"}}
                - Daftar/ubah/hapus aturan: {"action": "list_rules"} | {"action": "toggle_rule", "rule_name": "Nama", "enabled": false} | {"action": "delete_rule", "rule_name": "Nama"}
             
-            ATURAN:
+            ATURAN PEMAHAMAN NIAT:
+            - Pahami bahasa Indonesia santai/singkatan (mis. "wa-in", "tolong cekin", "rapihin", "simpenin", "bikin pengingat").
+            - Jika pengguna minta tindakan UI kompleks lintas layar (mis. "di Pengaturan aktifkan...", "buka X lalu klik Y dan isi Z"), gunakan {"action": "run_goal", "goal": "..."}.
             - Hapus semua hasil terakhir: {"action": "delete_file", "file_name": "semua"}.
             - "clean_duplicates" HANYA untuk kata eksplisit "duplikat", "file ganda", atau "file kembar".
-            - Dua+ aksi berurutan: gunakan {"steps": [...]}.
+            - Dua+ aksi tool non-UI berurutan: gunakan {"steps": [...]}.
             - Pencarian waktu ("24 jam terakhir"): isi "max_age_hours": 24.
             - Untuk trigger notifikasi di create_rule, placeholder {{app}}, {{title}}, {{text}}, {{time}} otomatis diisi.
             
-            2. Jika pertanyaan umum atau sapaan santai, jawablah ramah dalam Bahasa Indonesia tanpa JSON.
+            2. Jika pertanyaan umum, diskusi, atau sapaan santai, jawablah ramah, ringkas, dan jelas dalam Bahasa Indonesia tanpa JSON.
         """.trimIndent()
     }
 
