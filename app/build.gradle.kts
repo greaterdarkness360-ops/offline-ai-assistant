@@ -81,4 +81,7 @@ dependencies {
 
     // Google AI Cloud (Gemini Flash Hybrid)
     implementation("com.google.ai.client.generativeai:generativeai:0.9.0")
+
+    // Background Automation & Scheduling (WorkManager)
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 }

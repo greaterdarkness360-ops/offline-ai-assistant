@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TOWR</string>
+    <string name="accessibility_service_description">Mengizinkan TOWR membaca layar aktif dan membantu menjalankan klik, pengisian teks, gulir layar, serta pengiriman pesan otomatis sesuai perintah dan aturan otomasi Anda.</string>
+</resources>

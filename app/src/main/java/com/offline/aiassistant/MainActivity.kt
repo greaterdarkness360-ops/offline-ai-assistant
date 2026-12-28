@@ -47,13 +47,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import android.os.Build
 import com.offline.aiassistant.ai.GeminiCloudEngine
 import com.offline.aiassistant.ai.GemmaEngine
+import com.offline.aiassistant.automation.AutomationScheduler
+import com.offline.aiassistant.automation.AutomationStore
+import com.offline.aiassistant.automation.TowrNotificationHelper
 import com.offline.aiassistant.router.ActionRouter
 import com.offline.aiassistant.router.PendingDeleteInfo
 import com.offline.aiassistant.router.RouterResponse
 import com.offline.aiassistant.tools.FileSearchResult
 import com.offline.aiassistant.tools.FileTools
+import com.offline.aiassistant.ui.AutomationDashboardDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -104,9 +109,21 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val neededPermissions = mutableListOf<String>()
         if (checkSelfPermission(android.Manifest.permission.READ_CONTACTS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(android.Manifest.permission.READ_CONTACTS), 101)
+            neededPermissions.add(android.Manifest.permission.READ_CONTACTS)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            neededPermissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (neededPermissions.isNotEmpty()) {
+            requestPermissions(neededPermissions.toTypedArray(), 101)
+        }
+
+        TowrNotificationHelper.ensureChannel(this)
+        AutomationScheduler.rescheduleAllEnabledRules(this)
 
         gemmaEngine = GemmaEngine(this)
         actionRouter = ActionRouter(this)
@@ -195,6 +212,13 @@ fun TowrMainScreen(gemmaEngine: GemmaEngine, actionRouter: ActionRouter) {
     var inputPrompt by remember { mutableStateOf("") }
     var engineStatusText by remember { mutableStateOf("Memeriksa model on-device...") }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showAutomationDialog by remember { mutableStateOf(false) }
+    val automationStore = remember { AutomationStore(context) }
+    var activeRuleCount by remember { mutableIntStateOf(automationStore.getRules().count { it.enabled }) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
 
     var hybridModeEnabled by remember { mutableStateOf(prefs.getBoolean("hybrid_mode_enabled", false)) }
     var apiKey by remember { mutableStateOf(prefs.getString("gemini_api_key", "") ?: "") }
@@ -204,7 +228,7 @@ fun TowrMainScreen(gemmaEngine: GemmaEngine, actionRouter: ActionRouter) {
         mutableStateListOf(
             TowrChatMessage(
                 sender = MessageSender.TOWR,
-                messageText = "TOWR Executive Assistant aktif. Siap mengeksekusi berkas, WhatsApp, dan email Anda.",
+                messageText = "TOWR Agent AI aktif. Siap mengeksekusi berkas, WhatsApp, email, notifikasi, dan otomasi terjadwal Anda.",
                 timestamp = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
             )
         )
@@ -291,6 +315,8 @@ fun TowrMainScreen(gemmaEngine: GemmaEngine, actionRouter: ActionRouter) {
                     Toast.makeText(context, "Mode 100% Offline (Tanpa Internet)", Toast.LENGTH_SHORT).show()
                 }
             },
+            onAutomationClick = { showAutomationDialog = true },
+            activeRuleCount = activeRuleCount,
             onSettingsClick = { showSettingsDialog = true },
             onClearHistoryClick = {
                 messages.clear()
@@ -500,8 +526,26 @@ fun TowrMainScreen(gemmaEngine: GemmaEngine, actionRouter: ActionRouter) {
                             )
                         }
 
+                        activeRuleCount = automationStore.getRules().count { it.enabled }
                         listState.animateScrollToItem(messages.size - 1)
                     }
+                }
+            }
+        )
+    }
+
+    if (showAutomationDialog) {
+        AutomationDashboardDialog(
+            onDismiss = {
+                showAutomationDialog = false
+                activeRuleCount = automationStore.getRules().count { it.enabled }
+            },
+            onRulesChanged = {
+                activeRuleCount = automationStore.getRules().count { it.enabled }
+            },
+            onRequestPostNotificationPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
         )
@@ -525,8 +569,10 @@ fun TowrTopBar(
     statusText: String,
     isLoaded: Boolean,
     isHybrid: Boolean,
+    activeRuleCount: Int,
     onModelTextClick: () -> Unit,
     onBadgeClick: () -> Unit,
+    onAutomationClick: () -> Unit,
     onSettingsClick: () -> Unit,
     onClearHistoryClick: () -> Unit
 ) {
@@ -539,7 +585,7 @@ fun TowrTopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -549,16 +595,16 @@ fun TowrTopBar(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(36.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(TowrSurfaceElevated)
                         .border(1.5.dp, TowrElectricCyan, RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("T", color = TowrElectricCyan, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                    Text("T", color = TowrElectricCyan, fontWeight = FontWeight.Bold, fontSize = 19.sp)
                 }
 
-                Spacer(modifier = Modifier.width(10.dp))
+                Spacer(modifier = Modifier.width(8.dp))
 
                 Column(
                     modifier = Modifier
@@ -568,33 +614,56 @@ fun TowrTopBar(
                     Text(
                         text = "TOWR AGENT AI",
                         color = TowrTextPrimary,
-                        fontSize = 16.sp,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
                     )
                     Text(
                         text = if (isLoaded) statusText else "📁 $statusText (Ketuk untuk pilih)",
                         color = if (isLoaded) TowrSkyBlue else Color(0xFFFFB74D),
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                IconButton(onClick = onSettingsClick, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Settings, contentDescription = "Pengaturan", tint = TowrSkyBlue, modifier = Modifier.size(19.dp))
+                Box(modifier = Modifier.size(30.dp)) {
+                    IconButton(onClick = onAutomationClick, modifier = Modifier.fillMaxSize()) {
+                        Icon(
+                            Icons.Default.Build,
+                            contentDescription = "Panel Otomasi",
+                            tint = if (activeRuleCount > 0) TowrEmeraldGreen else TowrElectricCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    if (activeRuleCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 4.dp, end = 4.dp)
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(TowrEmeraldGreen)
+                        )
+                    }
                 }
 
-                IconButton(onClick = onClearHistoryClick, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Delete, contentDescription = "Hapus Riwayat", tint = TowrTextSecondary, modifier = Modifier.size(19.dp))
+                IconButton(onClick = onSettingsClick, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Settings, contentDescription = "Pengaturan", tint = TowrSkyBlue, modifier = Modifier.size(18.dp))
                 }
+
+                IconButton(onClick = onClearHistoryClick, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Delete, contentDescription = "Hapus Riwayat", tint = TowrTextSecondary, modifier = Modifier.size(18.dp))
+                }
+
+                Spacer(modifier = Modifier.width(2.dp))
 
                 if (isHybrid) {
                     Row(
@@ -603,12 +672,12 @@ fun TowrTopBar(
                             .background(Color(0xFF0C2A3A))
                             .border(1.dp, TowrElectricCyan, RoundedCornerShape(8.dp))
                             .clickable { onBadgeClick() }
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                            .padding(horizontal = 7.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(TowrElectricCyan))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text("HYBRID CLOUD", color = TowrElectricCyan, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("HYBRID", color = TowrElectricCyan, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                     }
                 } else {
                     Row(
@@ -617,12 +686,12 @@ fun TowrTopBar(
                             .background(TowrGreenBg)
                             .border(1.dp, TowrEmeraldGreen, RoundedCornerShape(8.dp))
                             .clickable { onBadgeClick() }
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                            .padding(horizontal = 7.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(TowrEmeraldGreen))
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text("100% OFFLINE", color = TowrEmeraldGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("OFFLINE", color = TowrEmeraldGreen, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -633,11 +702,14 @@ fun TowrTopBar(
 @Composable
 fun QuickActionChipsRow(onChipClicked: (String) -> Unit) {
     val quickActions = listOf(
+        Pair("⚡ Daftar Aturan", "daftar aturan"),
+        Pair("🔔 Cek Notifikasi", "cek notifikasi"),
+        Pair("📱 Baca Layar", "baca layar"),
         Pair("🔍 Cari File...", "cari file "),
         Pair("⏰ 24 Jam Terakhir", "cari file paling baru 24 jam terakhir"),
         Pair("📬 Cek Email", "cek email masuk"),
         Pair("📑 File Duplikat", "file ganda"),
-        Pair("📱 Pemakaian HP", "pemakaian aplikasi"),
+        Pair("📊 Pemakaian HP", "pemakaian aplikasi"),
         Pair("💬 Chat WhatsApp", "kirim wa ke ")
     )
 

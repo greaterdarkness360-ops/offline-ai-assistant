@@ -1,6 +1,12 @@
 package com.offline.aiassistant.router
 
 import android.content.Context
+import com.offline.aiassistant.automation.AutomationRule
+import com.offline.aiassistant.automation.AutomationScheduler
+import com.offline.aiassistant.automation.AutomationStore
+import com.offline.aiassistant.automation.TowrAccessibilityService
+import com.offline.aiassistant.automation.TowrNotificationHelper
+import com.offline.aiassistant.automation.TriggerType
 import com.offline.aiassistant.tools.AppLauncherTool
 import com.offline.aiassistant.tools.FileItemInfo
 import com.offline.aiassistant.tools.FileTools
@@ -12,12 +18,16 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.json.JSONObject
 import android.os.Environment
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Serializable
 data class AgentAction(
@@ -38,7 +48,22 @@ data class AgentAction(
     val text: String? = null,
     val file_path: String? = null,
     val title: String? = null,
-    val content: String? = null
+    val content: String? = null,
+    val auto_send: Boolean? = false,
+    val direction: String? = null,
+    val field_hint: String? = null,
+    val global_action: String? = null,
+    val limit: Int? = null,
+    val rule_id: String? = null,
+    val rule_name: String? = null,
+    val trigger_type: String? = null,
+    val package_filter: String? = null,
+    val keyword_filter: String? = null,
+    val interval_minutes: Long? = null,
+    val delay_minutes: Long? = null,
+    val enabled: Boolean? = null,
+    val task_action: AgentAction? = null,
+    val steps: List<AgentAction>? = null
 )
 
 data class StepExecutionLog(
@@ -70,6 +95,7 @@ class ActionRouter(private val context: Context) {
     private val appLauncherTool = AppLauncherTool(context)
     private val usageStatsTool = UsageStatsTool(context)
     private val shareBridgeTool = ShareBridgeTool(context)
+    private val automationStore = AutomationStore(context)
 
     private val prefs = context.getSharedPreferences("towr_prefs", Context.MODE_PRIVATE)
 
@@ -138,7 +164,16 @@ class ActionRouter(private val context: Context) {
         )
     }
 
-    suspend fun processInstruction(input: String): RouterResponse = withContext(Dispatchers.IO) {
+    suspend fun processInstructionBackground(input: String): RouterResponse =
+        processInstructionInternal(input, backgroundMode = true)
+
+    suspend fun processInstruction(input: String): RouterResponse =
+        processInstructionInternal(input, backgroundMode = false)
+
+    private suspend fun processInstructionInternal(
+        input: String,
+        backgroundMode: Boolean
+    ): RouterResponse = withContext(Dispatchers.IO) {
         val trimmed = input.trim()
 
         val actionPlan = extractActionPlan(trimmed)
@@ -148,7 +183,7 @@ class ActionRouter(private val context: Context) {
             }
             return@withContext if (actionPlan.size == 1) {
                 val start = System.currentTimeMillis()
-                val res = executeJsonAction(actionPlan[0], null)
+                val res = executeJsonAction(actionPlan[0], null, backgroundMode)
                 val log = StepExecutionLog(
                     action = actionPlan[0].action,
                     detail = res.message.lineSequence().firstOrNull()?.take(80) ?: "",
@@ -157,7 +192,7 @@ class ActionRouter(private val context: Context) {
                 )
                 res.copy(stepLogs = listOf(log))
             } else {
-                executeActionPlan(actionPlan)
+                executeActionPlan(actionPlan, backgroundMode)
             }
         }
 
@@ -169,11 +204,44 @@ class ActionRouter(private val context: Context) {
                 RouterResponse(fetchEmailsFromGas(null))
             }
 
+            // BACA NOTIFIKASI MASUK (NotificationListenerService)
+            lower.contains("cek notifikasi") || lower.contains("baca notifikasi") || lower.contains("notifikasi terbaru") || lower.contains("ada notifikasi") -> {
+                RouterResponse(readCapturedNotifications(10, null))
+            }
+
+            // DAFTAR ATURAN OTOMASI
+            lower.contains("daftar aturan") || lower.contains("aturan otomatis") || lower.contains("list aturan") -> {
+                RouterResponse(listAutomationRules())
+            }
+
+            // BACA & KENDALI LAYAR (AccessibilityService)
+            lower.contains("baca layar") || lower.contains("lihat layar") || lower.contains("isi layar") -> {
+                val svc = TowrAccessibilityService.instance
+                RouterResponse(svc?.readScreenSummary() ?: accessibilityNotEnabledMessage())
+            }
+
+            lower.startsWith("klik ") || lower.startsWith("tekan ") -> {
+                val target = trimmed.replace(Regex("(?i)^(klik|tekan)\\s+"), "").trim()
+                val svc = TowrAccessibilityService.instance
+                RouterResponse(svc?.clickNodeByText(target) ?: accessibilityNotEnabledMessage())
+            }
+
+            lower.startsWith("gulir ") || lower.startsWith("scroll ") -> {
+                val dir = trimmed.replace(Regex("(?i)^(gulir|scroll)\\s+"), "").trim()
+                val svc = TowrAccessibilityService.instance
+                RouterResponse(svc?.scrollScreen(dir) ?: accessibilityNotEnabledMessage())
+            }
+
             // EKSEKUSI PENGHAPUSAN FILE DENGAN GUARDRAIL & KARTU KONFIRMASI (P2)
             lower.startsWith("hapus file") || lower.startsWith("hapus") -> {
                 if (lower.contains("ganda") || lower.contains("duplikat")) {
-                    val msg = fileTools.cleanDuplicateFiles("Download", deleteDuplicates = true)
-                    RouterResponse(msg)
+                    if (backgroundMode) {
+                        val list = fileTools.getDuplicateFilesList("Download")
+                        RouterResponse("Ditemukan ${list.size} file duplikat di folder Download. Buka TOWR untuk mengonfirmasi penghapusan.")
+                    } else {
+                        val msg = fileTools.cleanDuplicateFiles("Download", deleteDuplicates = true)
+                        RouterResponse(msg)
+                    }
                 } else {
                     val targetName = trimmed
                         .replace(Regex("(?i)^(hapus file|hapus)\\s*"), "")
@@ -278,7 +346,10 @@ class ActionRouter(private val context: Context) {
         }
     }
 
-    private suspend fun executeActionPlan(actions: List<AgentAction>): RouterResponse {
+    private suspend fun executeActionPlan(
+        actions: List<AgentAction>,
+        backgroundMode: Boolean
+    ): RouterResponse {
         val stepLogs = mutableListOf<StepExecutionLog>()
         val messages = mutableListOf<String>()
         var latestFiles: List<FileItemInfo> = emptyList()
@@ -288,7 +359,7 @@ class ActionRouter(private val context: Context) {
         for ((index, action) in actions.withIndex()) {
             val stepStart = System.currentTimeMillis()
             val response = try {
-                executeJsonAction(action, lastGeneratedFilePath)
+                executeJsonAction(action, lastGeneratedFilePath, backgroundMode)
             } catch (e: Exception) {
                 RouterResponse("Gagal menjalankan langkah ${index + 1} (${action.action}): ${e.localizedMessage}")
             }
@@ -336,7 +407,11 @@ class ActionRouter(private val context: Context) {
         )
     }
 
-    private suspend fun executeJsonAction(action: AgentAction, fallbackFilePath: String?): RouterResponse {
+    private suspend fun executeJsonAction(
+        action: AgentAction,
+        fallbackFilePath: String?,
+        backgroundMode: Boolean
+    ): RouterResponse {
         return when (action.action.lowercase()) {
             // INTEGRASI EMAIL (GOOGLE APPS SCRIPT)
             "check_email", "fetch_emails", "get_emails", "read_emails", "list_emails", "email" -> {
@@ -358,20 +433,37 @@ class ActionRouter(private val context: Context) {
                 RouterResponse("Ditemukan ${list.size} file:", list)
             }
             "clean_duplicates" -> {
-                if (action.delete_duplicates == true) {
+                if (action.delete_duplicates == true && !backgroundMode) {
                     RouterResponse(fileTools.cleanDuplicateFiles(action.folder ?: "Download", deleteDuplicates = true))
                 } else {
-                    val list = fileTools.getDuplicateFilesList(action.folder ?: "Download")
+                    val folder = action.folder ?: "Download"
+                    val list = fileTools.getDuplicateFilesList(folder)
                     FileTools.lastSearchResults.clear()
                     FileTools.lastSearchResults.addAll(list)
-                    FileTools.lastSearchQuery = "File duplikat (${action.folder ?: "Download"})"
-                    RouterResponse("Ditemukan ${list.size} file ganda:", list)
+                    FileTools.lastSearchQuery = "File duplikat ($folder)"
+                    val note = if (action.delete_duplicates == true && backgroundMode) {
+                        " (penghapusan otomatis ditahan, buka TOWR untuk konfirmasi)"
+                    } else ""
+                    RouterResponse("Ditemukan ${list.size} file ganda di $folder$note:", list)
                 }
             }
             "images_to_pdf" -> RouterResponse(fileTools.convertImagesToPdf(action.images ?: emptyList(), action.output_pdf ?: "TOWR_Result.pdf"))
             "open_app" -> RouterResponse(appLauncherTool.openAppByName(action.app_name ?: ""))
             "inspect_usage" -> RouterResponse(usageStatsTool.getRecentUsageSummary())
-            "share_wa" -> RouterResponse(shareBridgeTool.shareTextToApp(action.text ?: "", "whatsapp", action.contact_name))
+            "share_wa" -> {
+                val openResult = shareBridgeTool.shareTextToApp(action.text ?: "", "whatsapp", action.contact_name)
+                if (action.auto_send == true) {
+                    val queued = TowrAccessibilityService.scheduleWhatsAppAutoSend()
+                    val suffix = if (queued) {
+                        "\n🤖 Auto-kirim diaktifkan via Accessibility Service."
+                    } else {
+                        "\n⚠️ Auto-kirim belum aktif. Aktifkan 'TOWR Screen Automation' di Panel Otomasi agar tombol Kirim ditekan otomatis."
+                    }
+                    RouterResponse(openResult + suffix)
+                } else {
+                    RouterResponse(openResult)
+                }
+            }
             "share_text" -> RouterResponse(shareBridgeTool.shareTextToApp(action.text ?: "", action.target_app ?: "general", action.contact_name))
             "share_file" -> {
                 val requestedPath = action.file_path?.trim().orEmpty()
@@ -388,8 +480,167 @@ class ActionRouter(private val context: Context) {
                 }
             }
             "save_note_for_notion" -> RouterResponse(shareBridgeTool.saveNoteForNotion(action.title ?: "Catatan", action.content ?: ""))
+
+            // NOTIFIKASI (NotificationListenerService & NotificationHelper)
+            "read_notifications", "check_notifications", "get_notifications" -> {
+                RouterResponse(readCapturedNotifications(action.limit ?: 10, action.package_filter ?: action.query))
+            }
+            "notify_user", "notify" -> {
+                val title = action.title?.ifBlank { "TOWR Reminder" } ?: "TOWR Reminder"
+                val body = action.text ?: action.content ?: action.query ?: ""
+                val ok = TowrNotificationHelper.postNotification(context, title, body)
+                if (ok) RouterResponse("🔔 Notifikasi terkirim: $title")
+                else RouterResponse("⚠️ Izin notifikasi belum aktif. Aktifkan izin notifikasi di Panel Otomasi.")
+            }
+
+            // OTOMASI LAYAR (AccessibilityService)
+            "read_screen", "inspect_screen" -> {
+                val svc = TowrAccessibilityService.instance
+                RouterResponse(svc?.readScreenSummary() ?: accessibilityNotEnabledMessage())
+            }
+            "click_screen", "tap_screen" -> {
+                val target = action.text ?: action.query ?: ""
+                val svc = TowrAccessibilityService.instance
+                RouterResponse(svc?.clickNodeByText(target) ?: accessibilityNotEnabledMessage())
+            }
+            "input_screen_text", "type_text" -> {
+                val svc = TowrAccessibilityService.instance
+                RouterResponse(svc?.inputText(action.text ?: "", action.field_hint) ?: accessibilityNotEnabledMessage())
+            }
+            "scroll_screen" -> {
+                val svc = TowrAccessibilityService.instance
+                RouterResponse(svc?.scrollScreen(action.direction ?: "down") ?: accessibilityNotEnabledMessage())
+            }
+            "global_action" -> {
+                val svc = TowrAccessibilityService.instance
+                RouterResponse(svc?.performSystemAction(action.global_action ?: action.text ?: "") ?: accessibilityNotEnabledMessage())
+            }
+
+            // ATURAN OTOMASI & PENJADWALAN (WorkManager)
+            "list_rules" -> RouterResponse(listAutomationRules())
+            "create_rule" -> RouterResponse(createAutomationRuleFromAction(action))
+            "toggle_rule" -> {
+                val target = action.rule_id ?: action.rule_name ?: action.query ?: ""
+                val updated = automationStore.toggleRule(target, action.enabled)
+                if (updated == null) {
+                    RouterResponse("Aturan '$target' tidak ditemukan.")
+                } else {
+                    AutomationScheduler.scheduleRule(context, updated)
+                    RouterResponse("⚡ Aturan '${updated.name}' sekarang ${if (updated.enabled) "AKTIF" else "NONAKTIF"}.")
+                }
+            }
+            "delete_rule" -> {
+                val target = action.rule_id ?: action.rule_name ?: action.query ?: ""
+                val removed = automationStore.deleteRule(target)
+                if (removed == null) {
+                    RouterResponse("Aturan '$target' tidak ditemukan.")
+                } else {
+                    AutomationScheduler.cancelRule(context, removed.id)
+                    RouterResponse("🗑️ Aturan '${removed.name}' berhasil dihapus.")
+                }
+            }
+            "schedule_action" -> {
+                val delayMin = (action.delay_minutes ?: action.interval_minutes ?: 15L).coerceAtLeast(1L)
+                val label = action.rule_name ?: action.title ?: "Tugas Terjadwal TOWR"
+                val nestedJson = when {
+                    !action.steps.isNullOrEmpty() -> jsonParser.encodeToString(action.steps)
+                    action.task_action != null -> jsonParser.encodeToString(action.task_action)
+                    else -> {
+                        val fallbackText = action.text ?: action.content ?: action.query ?: label
+                        jsonParser.encodeToString(
+                            AgentAction(action = "notify_user", title = label, text = fallbackText)
+                        )
+                    }
+                }
+                AutomationScheduler.scheduleOneOffAction(context, label, nestedJson, delayMin)
+                RouterResponse("⏰ Tugas '$label' dijadwalkan berjalan dalam $delayMin menit via WorkManager.")
+            }
+
             else -> RouterResponse("Aksi '${action.action}' tidak dikenali oleh sistem TOWR.")
         }
+    }
+
+    private fun accessibilityNotEnabledMessage(): String {
+        return "⚠️ Layanan Aksesibilitas TOWR belum aktif.\nBuka ikon Panel Otomasi [⚡] di kanan atas > Aktifkan 'TOWR Screen Automation'."
+    }
+
+    private fun readCapturedNotifications(limit: Int, filter: String?): String {
+        val all = automationStore.getCapturedNotifications()
+        if (all.isEmpty()) {
+            return "🔔 Belum ada notifikasi yang tercatat.\nPastikan izin 'TOWR Notification Trigger' aktif di Panel Otomasi."
+        }
+        val q = filter?.trim().orEmpty()
+        val filtered = if (q.isBlank()) all else all.filter {
+            it.appName.contains(q, ignoreCase = true) ||
+                it.packageName.contains(q, ignoreCase = true) ||
+                it.title.contains(q, ignoreCase = true) ||
+                it.text.contains(q, ignoreCase = true)
+        }
+        val shown = filtered.take(limit.coerceIn(1, 20))
+        if (shown.isEmpty()) {
+            return "🔔 Tidak ada notifikasi yang cocok dengan filter '$q'."
+        }
+        val sdf = SimpleDateFormat("dd/MM HH:mm", Locale.getDefault())
+        return buildString {
+            append("🔔 ${shown.size} Notifikasi Terbaru:\n\n")
+            shown.forEachIndexed { idx, n ->
+                val timeStr = sdf.format(Date(n.timestamp))
+                append("${idx + 1}. [${n.appName} • $timeStr]\n")
+                if (n.title.isNotBlank()) append("   • ${n.title}\n")
+                if (n.text.isNotBlank()) append("   • ${n.text.take(140)}\n")
+            }
+        }.trim()
+    }
+
+    private fun listAutomationRules(): String {
+        val rules = automationStore.getRules()
+        if (rules.isEmpty()) {
+            return "⚡ Belum ada aturan otomasi.\nKetuk ikon Panel Otomasi [⚡] di kanan atas untuk membuat aturan dari template atau custom."
+        }
+        return buildString {
+            append("⚡ Daftar Aturan Otomasi (${rules.size}):\n\n")
+            rules.forEachIndexed { idx, r ->
+                val status = if (r.enabled) "🟢 AKTIF" else "⚪ NONAKTIF"
+                val triggerDesc = when (r.triggerType) {
+                    TriggerType.NOTIFICATION -> "Notifikasi (${r.packageFilter.ifBlank { "semua app" }}${if (r.keywordFilter.isNotBlank()) ", kata: '${r.keywordFilter}'" else ""})"
+                    TriggerType.SCHEDULE -> "Tiap ${r.intervalMinutes} menit"
+                }
+                append("${idx + 1}. [${r.id}] ${r.name} — $status\n")
+                append("   • Trigger: $triggerDesc\n")
+            }
+        }.trim()
+    }
+
+    private fun createAutomationRuleFromAction(action: AgentAction): String {
+        val name = action.rule_name?.trim().orEmpty().ifBlank { "Aturan TOWR Baru" }
+        val trig = if (action.trigger_type.equals("notification", ignoreCase = true)) {
+            TriggerType.NOTIFICATION
+        } else {
+            TriggerType.SCHEDULE
+        }
+        val payloadJson = when {
+            !action.steps.isNullOrEmpty() -> jsonParser.encodeToString(action.steps)
+            action.task_action != null -> jsonParser.encodeToString(action.task_action)
+            !action.text.isNullOrBlank() && action.text.trim().startsWith("{") -> action.text.trim()
+            else -> jsonParser.encodeToString(
+                AgentAction(action = "notify_user", title = name, text = action.text ?: action.content ?: "Aturan '$name' aktif.")
+            )
+        }
+        val rule = AutomationRule(
+            name = name,
+            enabled = true,
+            triggerType = trig,
+            packageFilter = action.package_filter?.trim().orEmpty(),
+            keywordFilter = action.keyword_filter?.trim().orEmpty(),
+            intervalMinutes = (action.interval_minutes ?: 60L).coerceAtLeast(15L),
+            actionJson = payloadJson,
+            notifyOnRun = true
+        )
+        automationStore.upsertRule(rule)
+        if (rule.triggerType == TriggerType.SCHEDULE) {
+            AutomationScheduler.scheduleRule(context, rule)
+        }
+        return "✅ Aturan otomasi '${rule.name}' berhasil dibuat (ID: ${rule.id}) dan diaktifkan!"
     }
 
     private fun parseWhatsAppCommand(trimmed: String): Pair<String?, String> {
